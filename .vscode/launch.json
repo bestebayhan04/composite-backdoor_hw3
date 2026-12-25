@@ -1,0 +1,10 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {"name": "1 Unit tests", "type": "debugpy", "request": "launch", "module": "pytest", "args": ["-q"], "console": "integratedTerminal"},
+    {"name": "2 Smoke test", "type": "debugpy", "request": "launch", "program": "main.py", "args": ["all", "--smoke"], "console": "integratedTerminal"},
+    {"name": "3 Time estimate", "type": "debugpy", "request": "launch", "program": "main.py", "args": ["bench"], "console": "integratedTerminal"},
+    {"name": "4 Full run", "type": "debugpy", "request": "launch", "program": "main.py", "args": ["all", "--with-single"], "console": "integratedTerminal"},
+    {"name": "5 Tables and figures only", "type": "debugpy", "request": "launch", "program": "main.py", "args": ["report"], "console": "integratedTerminal"}
+  ]
+}
