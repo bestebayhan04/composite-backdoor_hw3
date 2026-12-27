@@ -1,15 +1,18 @@
 """Command line interface. See README.md for the command behind every figure and table."""
 import argparse
 import os
+import shutil
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")   # must be set before importing torch
 
 import torch
 
-from cbd.config import ALL, EXPERIMENTS, NC_MODELS, OPTIONAL, Config, pretty, smoke_config
+from cbd.config import (ALL, EXPERIMENTS, MAX_VAL, MIN_VAL, NC_MODELS, OPTIONAL, TUNING, WEIGHT_KEYS,
+                        Config, pretty, smoke_config)
 from cbd.data import augment, load_data, to_float
 from cbd.losses import untargeted_loss
 from cbd.metrics import evaluate
@@ -22,7 +25,7 @@ from cbd.triggers import LearnableTriggers, TriggerSet, fixed_triggers
 from cbd.utils import get_device, load_json, load_torch, save_json, save_torch
 
 
-def train_one(name, data, cfg, runs):
+def train_one(name, data, cfg, runs, results):
     """Train one model of Table 2 (and what it depends on)."""
     e, device = ALL[name], data.x.device
     unt = untargeted_loss(e.unt, cfg.kappa)
@@ -36,11 +39,78 @@ def train_one(name, data, cfg, runs):
             plan = build_plan(data.y_cpu, data.train_idx, e.rho, e.use_t2_group, cfg)
             print(f"[{name}] {plan.sizes}")
         return fit(name, runs / name, data, PoisonObjective(plan, trig, device), cfg, trig, unt)
+    cfg = tuned(cfg, results)       # selected weights; the surrogate search keeps the defaults
     learn = None
     if e.triggers.startswith("learn"):
         learn = LearnableTriggers(e.triggers.split("_")[1], cfg).to(device)
     objective = ControlObjective(learn or trig, unt, cfg, single=e.single)
     return fit(name, runs / name, data, objective, cfg, trig, unt, learnable=learn)
+
+
+def weights_of(config: dict):
+    """The attack weights stored in a checkpoint."""
+    return {k: config[k] for k in WEIGHT_KEYS}
+
+
+def set_aside(run_dir, keep, name):
+    """Move an existing run folder to keep/name, so that no result is lost."""
+    target, i = keep / name, 2
+    while target.exists():
+        target, i = keep / f"{name}_{i}", i + 1
+    keep.mkdir(parents=True, exist_ok=True)
+    shutil.move(run_dir, target)
+
+
+def tune(data, cfg, runs, results):
+    """Choose the attack weights of the training-control models on the validation set.
+
+    Every candidate is a complete T-bnd training. Scores are means over the last five epochs on
+    the 1,000 validation images; the test set is not used. Rule, fixed before the
+    search: among the candidates that satisfy MIN_VAL and MAX_VAL, take the highest CA; if none
+    does, keep the untuned setting.
+    """
+    folder, rows = runs / "tuning", []
+    trig = fixed_triggers().to(data.x.device)
+    unt = untargeted_loss("margin", cfg.kappa)
+    for i, (label, change) in enumerate(TUNING.items()):
+        c, run_dir = replace(cfg, **change), folder / f"candidate_{i}"
+        old = runs / "T-bnd" / "final.pt"
+        if not (run_dir / "final.pt").exists() and old.exists() \
+                and weights_of(load_torch(old)["config"]) == weights_of(c.to_dict()):
+            shutil.copytree(old.parent, run_dir, dirs_exist_ok=True)      # same setting: reuse it
+        r = fit(f"tune {label}", run_dir, data, ControlObjective(trig, unt, c), c, trig, unt)
+        last = [h["val"] for h in r["history"][-5:]]
+        row = {k: sum(v[k] for v in last) / len(last)
+               for k in ("CA", "ASR1", "ASR12", "Acc2", "leak1", "leak2")}
+        row["valid"] = all(row[k] >= v for k, v in MIN_VAL.items()) \
+            and all(row[k] <= v for k, v in MAX_VAL.items())
+        rows.append({"label": label, "folder": run_dir.name, **weights_of(c.to_dict()), **row})
+    best = max((r for r in rows if r["valid"]), key=lambda r: r["CA"], default=rows[0])
+    save_json({"candidates": rows, "selected": best["label"],
+               "weights": {k: best[k] for k in WEIGHT_KEYS}}, results / "tuning.json")
+    for r in rows:
+        print(f"[tune] {r['label']:16s} " + "  ".join(
+            f"{k} {100 * r[k]:.1f}" for k in ("CA", "ASR1", "ASR12", "Acc2", "leak1", "leak2"))
+            + ("" if r["valid"] else "  (attack constraint not met)"))
+    print(f"[tune] selected: {best['label']}")
+
+    # the winning run is T-bnd; the other models are trained again only if the weights changed
+    for n, e in ALL.items():
+        f = runs / n / "final.pt"
+        if e.kind == "control" and (runs / n).exists():
+            path = f if f.exists() else runs / n / "last.pt"
+            config = load_torch(path).get("config") if path.exists() else None
+            if config is None or weights_of(config) != {k: best[k] for k in WEIGHT_KEYS}:
+                set_aside(runs / n, runs / "untuned", n)
+                print(f"[tune] previous {n} moved to {runs / 'untuned'}")
+    if not (runs / "T-bnd").exists():
+        shutil.copytree(folder / best["folder"], runs / "T-bnd")
+
+
+def tuned(cfg, results):
+    """Configuration of the training-control models: cfg with the selected weights."""
+    path = results / "tuning.json"
+    return replace(cfg, **load_json(path)["weights"]) if path.exists() else cfg
 
 
 def finished(runs):
@@ -113,7 +183,7 @@ def cleanse_all(data, cfg, runs, results):
 def report(data, runs, results):
     """Rebuild every table and figure from the saved results (no GPU work)."""
     from cbd.figures import make_figures
-    from cbd.tables import make_tables
+    from cbd.tables import make_tables, tuning_table
     metrics = load_json(results / "metrics.json")
     nc = load_json(results / "nc.json") if (results / "nc.json").exists() else {}
     hist, stopped, trig, raw = {}, {}, {}, {}
@@ -123,6 +193,8 @@ def report(data, runs, results):
         if n in nc and (runs / n / "nc.pt").exists():
             raw[n] = load_torch(runs / n / "nc.pt")
     save_json(hist, results / "history.json")
+    if (results / "tuning.json").exists():
+        tuning_table(load_json(results / "tuning.json"), results / "tables")
     make_tables(metrics, hist, nc, results / "tables")
     example = to_float(data.val[0][:1]).cpu()[0]
     make_figures(metrics, hist, stopped, trig, nc, raw, example, results / "figures")
@@ -169,7 +241,7 @@ def benchmark(data, cfg):
 def main():
     """Parse the command line and run the requested stage."""
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("command", choices=["all", "train", "evaluate", "nc", "report", "bench", "list"])
+    ap.add_argument("command", choices=["all", "tune", "train", "evaluate", "nc", "report", "bench", "list"])
     ap.add_argument("--model", nargs="+", default=[], choices=list(ALL) + ["Surrogate"],
                     metavar="NAME", help="models for 'train' (see 'list')")
     ap.add_argument("--with-single", action="store_true",
@@ -196,6 +268,8 @@ def main():
 
     if a.command == "bench":
         return benchmark(data, cfg)
+    if a.command in ("all", "tune"):
+        tune(data, cfg, runs, results)
     if a.command in ("all", "train"):
         names = a.model if a.command == "train" else \
             list(EXPERIMENTS) + (list(OPTIONAL) if a.with_single else [])
@@ -203,7 +277,7 @@ def main():
             if n == "Surrogate":
                 train_surrogate(runs, data, cfg)
             else:
-                train_one(n, data, cfg, runs)
+                train_one(n, data, cfg, runs, results)
     if a.command in ("all", "evaluate"):
         evaluate_all(data, cfg, runs, results)
     if a.command in ("all", "nc"):

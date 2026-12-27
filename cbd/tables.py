@@ -40,6 +40,17 @@ def _metric_rows(res, names):
             for n in names if n in res]
 
 
+def tuning_table(tuning: dict, out_dir):
+    """Validation search over the attack weights (mean of the last five epochs)."""
+    keys = ["CA", "ASR1", "ASR12", "Acc2", "leak1", "leak2"]
+    write_table(out_dir, "B_tuning", ["Setting", "w1", "w12", "w2"] + keys
+                + ["Constraints met", "Selected"],
+                [[r["label"], r["w_t1"], r["w_t12"], r["w_t2"]]
+                 + [_fmt(k, r[k]) for k in keys]
+                 + ["yes" if r["valid"] else "no", "x" if r["label"] == tuning["selected"] else ""]
+                 for r in tuning["candidates"]])
+
+
 def make_tables(metrics: dict, hist: dict, nc: dict, out_dir):
     """Create all tables for which results exist."""
     res, head = metrics["models"], ["Model"] + METRICS + DIAG

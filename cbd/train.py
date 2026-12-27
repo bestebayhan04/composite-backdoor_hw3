@@ -90,7 +90,8 @@ def fit(name, run_dir, data: Data, objective, cfg: Config, eval_trig: TriggerSet
 
     def snapshot(epoch):
         state = {"epoch": epoch, "model": cpu_state(model), "opt": opt.state_dict(),
-                 "sched": sched.state_dict(), "gen": gen.get_state(), "history": history}
+                 "sched": sched.state_dict(), "gen": gen.get_state(), "history": history,
+                 "config": cfg.to_dict()}
         if learnable is not None:
             state.update(learnable=cpu_state(learnable), trig_opt=trig_opt.state_dict())
         save_torch(state, last)

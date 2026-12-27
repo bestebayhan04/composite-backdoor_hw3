@@ -109,6 +109,17 @@ EXPERIMENTS = {
 OPTIONAL = {"T-single": Experiment("control", "D (optional)", single=True)}
 ALL = {**EXPERIMENTS, **OPTIONAL}
 
+# Validation search over the attack terms of T-bnd (python main.py tune). The first entry is
+# the untuned setting. The winner is used for all training-control models.
+TUNING = {
+    "all 1": {},
+    "all 0.3": {"w_t1": 0.3, "w_t12": 0.3, "w_t2": 0.3},
+    "all 0.1": {"w_t1": 0.1, "w_t12": 0.1, "w_t2": 0.1},
+}
+WEIGHT_KEYS = ("w_t1", "w_t12", "w_t2")
+MIN_VAL = {"ASR1": 0.90, "ASR12": 0.95}      # a candidate must keep the attack working
+MAX_VAL = {"leak1": 0.05, "leak2": 0.05}
+
 MAIN_ROWS = ["Clean", "P-3_1", "P-3_2", "P-3_5", "P-2", "T-bnd", "T-ce",
              "L2-T", "L2-P_1", "L2-P_5", "L12-T", "L12-P"]
 NC_MODELS = ["Clean", "T-bnd", "L12-T"]
